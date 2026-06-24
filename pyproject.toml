@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "svet"
+version = "0.1.0"
+description = "CLI for controlling home lights via Yandex IoT API"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["PyYAML>=6.0.1", "certifi>=2024.2.2"]
+
+[project.scripts]
+svet = "svet.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
