@@ -1,57 +1,83 @@
 # svet
 
-`svet` is a small Python CLI for turning Yandex IoT devices on and off, and for changing brightness.
+Управление освещением через Умный дом Яндекса из терминала. Нужен Python 3.9 или новее.
 
-## Setup
+## Быстрый старт
 
-```bash
+```sh
 python3 -m pip install -e .
+export YANDEX_IOT_TOKEN="ваш-токен"
+svet add
 ```
 
-If you want to avoid installation, you can run the local wrapper from the repo root:
+Команда `svet add` покажет устройства аккаунта. Выберите номер и задайте короткое имя, например `desk`. Если имя уже занято, запись сохранится без изменений. Новую лампу сначала подключите в приложении «Дом с Алисой».
 
-```bash
-./svet on light
+Токен хранится в переменной окружения. Для чтения устройств нужен доступ `iot:view`, для управления — `iot:control`. Чтобы пользоваться всеми командами, выдайте оба разрешения. Подробнее в [документации Яндекса](https://yandex.ru/dev/dialogs/smart-home/doc/ru/concepts/platform-protocol).
+
+Можно запускать `./svet` из корня проекта без установки пакета. Для этого установите зависимости через `python3 -m pip install -r requirements.txt`.
+
+## Команды
+
+| Команда | Действие |
+| --- | --- |
+| `svet list` | Показать устройства аккаунта, комнаты, короткие имена и состояние |
+| `svet list --id` | Добавить колонку с ID устройств |
+| `svet add desk` | Выбрать устройство из списка и сохранить под именем `desk` |
+| `svet add desk device-id` | Сохранить известный ID локально без токена и проверки в сети |
+| `svet rename desk table` | Переименовать локальный псевдоним, сохранив ID |
+| `svet remove desk` | Удалить только псевдоним. Короткая форма — `svet rm desk` |
+| `svet status desk` | Показать состояние, яркость, активный цвет или температуру |
+| `svet on desk` | Включить |
+| `svet off desk` | Выключить |
+| `svet toggle desk` | Прочитать состояние и переключить свет |
+| `svet bri desk 60` | Установить яркость 60% |
+| `svet bri desk +10` | Прибавить 10 процентных пунктов |
+| `svet bri desk -10` | Убавить 10 процентных пунктов |
+| `svet temp desk 3000` | Установить температуру белого света 3000 К |
+| `svet color desk` | Открыть меню сцен, белого света и цветов |
+| `svet color desk FF5500` | Установить цвет по шестизначному HEX-коду |
+
+Вместо короткого имени можно передать ID из `svet list --id`. Для HEX со знаком `#` используйте кавычки, например `svet color desk "#FF5500"`, иначе оболочка может принять цвет за комментарий.
+
+`svet` принимает яркость от 0 до 100. Точные ограничения зависят от устройства. Для температуры команда проверяет диапазон лампы, для цвета автоматически выбирает RGB или HSV. Если состояние неизвестно, `toggle` завершится с ошибкой и оставит свет как есть. Список показывает последние известные значения, а `status` запрашивает состояние конкретного устройства.
+
+Для отключения цветов установите `NO_COLOR=1`. При перенаправлении вывода ANSI-коды отключаются автоматически.
+
+## Выбор цвета
+
+В терминале macOS или Linux запустите `svet color desk`. Стрелки **← →** переключают разделы, **↑ ↓** перемещают курсор. **Enter** применяет выбор. **Esc** или **Ctrl+C** закрывают меню без изменений.
+
+- **Сцены** — эффекты из ответа Яндекса для этой лампы. Цветные образцы условно передают их оттенки.
+- **Белый свет** — значения из [палитры Яндекса](https://yandex.ru/dev/dialogs/smart-home/doc/ru/concepts/color_setting) в пределах температурного диапазона устройства.
+- **Цвета** — локальная подборка из 12 оттенков для ламп с RGB или HSV. Яндекс сообщает модель цвета, а сами HEX-коды заданы в CLI.
+
+Меню показывает только доступные разделы. Для автоматизации без терминала передавайте HEX напрямую, например `svet color desk FF5500`.
+
+## Конфигурация
+
+При первом добавлении `svet` создаёт `~/.config/svet/devices.json`. Если JSON отсутствует, используются существующие `devices.yml` или `devices.yaml` из того же каталога. Указать другой файл можно перед командой.
+
+```sh
+svet --config ./devices.json add desk device-id
+svet --config ./devices.json status desk
 ```
-
-If you use a virtual environment, activate it first. After installation, `svet` should be available in your zsh session.
-
-```bash
-export YANDEX_IOT_TOKEN="your-token"
-```
-
-`svet` uses `certifi` for HTTPS certificate verification, which helps on macOS Python installs that do not ship with a usable system CA bundle.
-
-## Configuration
-
-By default, `svet` looks for `~/.config/svet/devices.json`.
-
-Create that file with your device aliases:
 
 ```json
 {
   "devices": {
-    "light": "device-id-1"
+    "desk": "device-id"
   }
 }
 ```
 
-You can also use `~/.config/svet/devices.yml` or pass `--config` if you want a different file.
+Команды `rename`, `remove` и `rm` работают без токена и не меняют устройства в аккаунте Яндекса. Если новое имя занято или старого имени нет, файл останется без изменений. После переименования обновите команды и скрипты, которые используют прежнее имя.
 
-## Usage
+При изменении псевдонимов файл записывается заново с сохранением остальных полей. Форматирование может измениться, комментарии YAML не сохраняются.
 
-```bash
-svet on light
-svet off light
-svet bri light 1
+## Проверка
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-If you prefer, you can also pass a device ID directly:
-
-```bash
-svet on device-id-1
-```
-
-## Environment
-
-- `YANDEX_IOT_TOKEN`: OAuth token for the Yandex IoT API
+Тесты используют временную конфигурацию и имитируют ответы Яндекса. Запросы к реальным устройствам не отправляются.
