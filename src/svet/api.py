@@ -79,6 +79,51 @@ class Device:
                     )
         return device
 
+    def temperature_action(self, kelvin: int) -> dict:
+        if not self.temperature_range:
+            raise ValueError(
+                f"«{self.name}» не поддерживает настройку температуры света."
+            )
+        low, high = self.temperature_range
+        if not low <= kelvin <= high:
+            raise ValueError(
+                f"Допустимая температура для «{self.name}» — {low}–{high} К."
+            )
+        return action("color_setting", "temperature_k", kelvin)
+
+    def scene_action(self, scene: str) -> dict:
+        if scene not in self.scenes:
+            raise ValueError(f"«{self.name}» не поддерживает сцену «{scene}».")
+        return action("color_setting", "scene", scene)
+
+    def color_action(self, rgb: int) -> dict:
+        if self.color_model == "rgb":
+            return action("color_setting", "rgb", rgb)
+        if self.color_model == "hsv":
+            r, g, b = rgb.to_bytes(3, "big")
+            h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            hsv = {"h": round(h * 360), "s": round(s * 100), "v": round(v * 100)}
+            return action("color_setting", "hsv", hsv)
+        raise ValueError(f"«{self.name}» не поддерживает настройку цвета.")
+
+
+def action(capability: str, instance: str, value: bool | int | str | dict) -> dict:
+    return {
+        "type": f"devices.capabilities.{capability}",
+        "state": {"instance": instance, "value": value},
+    }
+
+
+def power_action(value: bool) -> dict:
+    return action("on_off", "on", value)
+
+
+def brightness_action(value: int, *, relative: bool = False) -> dict:
+    item = action("range", "brightness", value)
+    if relative:
+        item["state"]["relative"] = True
+    return item
+
 
 class YandexIoTClient:
     def __init__(self, token: str) -> None:
@@ -101,70 +146,54 @@ class YandexIoTClient:
         return Device.from_api(data)
 
     def set_on_off(self, device_id: str, value: bool) -> None:
-        self._send_action(device_id, "on_off", "on", value)
+        self.send_actions({device_id: [power_action(value)]})
 
     def set_brightness(
         self, device_id: str, value: int, *, relative: bool = False
     ) -> None:
-        self._send_action(device_id, "range", "brightness", value, relative=relative)
+        self.send_actions({device_id: [brightness_action(value, relative=relative)]})
 
     def set_temperature(self, device: Device, kelvin: int) -> None:
-        if not device.temperature_range:
-            raise ValueError("Устройство не поддерживает настройку температуры света.")
-        low, high = device.temperature_range
-        if not low <= kelvin <= high:
-            raise ValueError(
-                f"Допустимая температура для «{device.name}» — {low}–{high} К."
-            )
-        self._send_action(device.id, "color_setting", "temperature_k", kelvin)
+        self.send_actions({device.id: [device.temperature_action(kelvin)]})
 
     def set_scene(self, device: Device, scene: str) -> None:
-        if scene not in device.scenes:
-            raise ValueError("Устройство не поддерживает эту сцену.")
-        self._send_action(device.id, "color_setting", "scene", scene)
+        self.send_actions({device.id: [device.scene_action(scene)]})
 
     def set_color(self, device: Device, rgb: int) -> None:
-        if device.color_model == "rgb":
-            self._send_action(device.id, "color_setting", "rgb", rgb)
-        elif device.color_model == "hsv":
-            r, g, b = rgb.to_bytes(3, "big")
-            h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-            hsv = {"h": round(h * 360), "s": round(s * 100), "v": round(v * 100)}
-            self._send_action(device.id, "color_setting", "hsv", hsv)
-        else:
-            raise ValueError("Устройство не поддерживает настройку цвета.")
+        self.send_actions({device.id: [device.color_action(rgb)]})
 
-    def _send_action(
-        self,
-        device_id: str,
-        capability: str,
-        instance: str,
-        value: bool | int | str | dict,
-        *,
-        relative: bool = False,
-    ) -> None:
-        state = {"instance": instance, "value": value}
-        if relative:
-            state["relative"] = True
-        action = {"type": f"devices.capabilities.{capability}", "state": state}
-        payload = {"devices": [{"id": device_id, "actions": [action]}]}
-        response = self._request("devices/actions", payload)
-        # A device may reject the action even on HTTP 200.
-        devices = response.get("devices") or []
-        if len(devices) != 1 or devices[0].get("id") != device_id:
-            raise RuntimeError("Яндекс не подтвердил выполнение команды.")
-        for item in devices[0].get("capabilities") or []:
-            state = item.get("state") or {}
-            if item.get("type") == action["type"] and state.get("instance") == instance:
-                result = state.get("action_result") or {}
-                if result.get("status") == "DONE":
-                    return
-                raise RuntimeError(
-                    result.get("error_message")
-                    or result.get("error_code")
-                    or "Команда отклонена."
-                )
-        raise RuntimeError("Яндекс не подтвердил выполнение команды.")
+    def send_actions(self, actions: dict[str, list[dict]]) -> None:
+        if not actions or not all(actions.values()):
+            raise ValueError(
+                "Для каждого устройства нужно указать хотя бы одно действие."
+            )
+        devices = [
+            {"id": device_id, "actions": items} for device_id, items in actions.items()
+        ]
+        response = self._request("devices/actions", {"devices": devices})
+
+        # HTTP 200 can include errors. Results may arrive in a different order.
+        results = {}
+        for device in response.get("devices") or []:
+            for item in device.get("capabilities") or []:
+                state = item.get("state") or {}
+                key = (device.get("id"), item.get("type"), state.get("instance"))
+                results[key] = state.get("action_result") or {}
+
+        errors = []
+        for device_id, items in actions.items():
+            for item in items:
+                instance = item["state"]["instance"]
+                result = results.get((device_id, item["type"], instance), {})
+                if result.get("status") != "DONE":
+                    message = (
+                        result.get("error_message")
+                        or result.get("error_code")
+                        or "Яндекс не подтвердил выполнение команды."
+                    )
+                    errors.append(f"{device_id} · {instance} — {message}")
+        if errors:
+            raise RuntimeError("\n".join(errors))
 
     def _request(self, path: str, payload: dict | None = None) -> dict:
         req = request.Request(

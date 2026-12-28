@@ -7,7 +7,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from .api import YandexIoTClient
+from .api import YandexIoTClient, brightness_action, power_action
 from .config import add_device, default_config_path, edit_alias, load_config
 from .output import color_sample, show_devices, show_status, style
 from .picker import choose_color
@@ -43,6 +43,42 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument("alias", help="Имя для удаления")
     remove.set_defaults(new_alias=None)
 
+    batch = commands.add_parser(
+        "set",
+        help="Изменить настройки одной или нескольких ламп",
+        description="Все изменения отправляются одним запросом.",
+        epilog="Пример: svet set desk --on --brightness 50 --temp 3000 --next floor --off",
+        allow_abbrev=False,
+    )
+    batch.add_argument(
+        "devices", nargs="+", metavar="DEVICE", help="Короткие имена или ID"
+    )
+    power = batch.add_mutually_exclusive_group()
+    power.add_argument(
+        "--on", dest="power", action="store_const", const=True, help="Включить"
+    )
+    power.add_argument(
+        "--off", dest="power", action="store_const", const=False, help="Выключить"
+    )
+    batch.add_argument(
+        "--brightness",
+        "--bri",
+        metavar="N",
+        help="Яркость 0–100 или изменение, например +10 или -10",
+    )
+    color = batch.add_mutually_exclusive_group()
+    color.add_argument(
+        "--temp", metavar="K", help="Температура белого света в кельвинах"
+    )
+    color.add_argument("--color", metavar="HEX", help="Цвет, например FF5500")
+    color.add_argument("--scene", metavar="ID", help="ID сцены, например ocean")
+    batch.add_argument(
+        "--next",
+        dest="next_group",
+        nargs=argparse.REMAINDER,
+        help="Другие устройства и их настройки",
+    )
+
     for command, description in [
         ("status", "Состояние, яркость и цвет"),
         ("on", "Включить"),
@@ -68,16 +104,90 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def validate_settings(
+    brightness: str | None = None, temp: str | None = None, color: str | None = None
+) -> None:
+    if brightness is not None and (
+        not re.fullmatch(r"[+-]?[0-9]{1,3}", brightness) or abs(int(brightness)) > 100
+    ):
+        raise ValueError(
+            "Укажите яркость от 0 до 100 или изменение, например +10 или -10."
+        )
+    if temp is not None and not re.fullmatch(r"[1-9][0-9]{0,4}", temp):
+        raise ValueError("Укажите температуру в кельвинах, например 3000.")
+    if color is not None and not re.fullmatch(r"#?[0-9a-fA-F]{6}", color):
+        raise ValueError('Укажите шесть цифр HEX, например FF5500 или "#FF5500".')
+
+
+def set_devices(
+    client: YandexIoTClient, groups: list[argparse.Namespace], aliases: dict[str, str]
+) -> None:
+    targets = {}
+    lookup = set()
+    for group in groups:
+        validate_settings(group.brightness, group.temp, group.color)
+        needs_device = any(
+            value is not None for value in (group.temp, group.color, group.scene)
+        )
+        if group.power is None and group.brightness is None and not needs_device:
+            raise ValueError(
+                "Укажите хотя бы одну настройку для каждой группы устройств."
+            )
+        for name in group.devices:
+            device_id = aliases.get(name, name)
+            if device_id in targets:
+                raise ValueError(f"Устройство «{name}» указано несколько раз.")
+            targets[device_id] = (name, group)
+            if needs_device:
+                lookup.add(device_id)
+
+    devices = {}
+    if len(lookup) == 1:
+        (device_id,) = lookup
+        devices[device_id] = client.get_device(device_id)
+    elif lookup:
+        devices = {device.id: device for device in client.list_devices()}
+
+    actions = {}
+    summaries = []
+    for device_id, (name, group) in targets.items():
+        items = []
+        details = []
+        if group.power is not None:
+            items.append(power_action(group.power))
+            details.append("включено" if group.power else "выключено")
+        if group.brightness is not None:
+            relative = group.brightness.startswith(("+", "-"))
+            items.append(brightness_action(int(group.brightness), relative=relative))
+            details.append(f"яркость {group.brightness}%")
+        if device_id in lookup:
+            device = devices.get(device_id)
+            if device is None:
+                raise ValueError(f"Устройство «{name}» не найдено.")
+            if device.offline:
+                raise RuntimeError(f"Нет связи с «{device.name}».")
+            if group.temp is not None:
+                items.append(device.temperature_action(int(group.temp)))
+                details.append(f"{group.temp} К")
+            elif group.color is not None:
+                rgb = int(group.color.removeprefix("#"), 16)
+                items.append(device.color_action(rgb))
+                details.append(color_sample(rgb))
+            else:
+                items.append(device.scene_action(group.scene))
+                details.append(group.scene)
+        actions[device_id] = items
+        summaries.append((name, " · ".join(details)))
+
+    client.send_actions(actions)
+    for name, summary in summaries:
+        print(style("✓", "32"), style(name, "1"), " · ", summary)
+
+
 def control(client: YandexIoTClient, args: argparse.Namespace, device_id: str) -> None:
     command = args.command
     if command == "bri":
-        if (
-            not re.fullmatch(r"[+-]?[0-9]{1,3}", args.value)
-            or abs(int(args.value)) > 100
-        ):
-            raise ValueError(
-                "Укажите яркость от 0 до 100 или изменение, например +10 или -10."
-            )
+        validate_settings(brightness=args.value)
         relative = args.value.startswith(("+", "-"))
         client.set_brightness(device_id, int(args.value), relative=relative)
         result = f"яркость {args.value}%"
@@ -85,14 +195,10 @@ def control(client: YandexIoTClient, args: argparse.Namespace, device_id: str) -
         client.set_on_off(device_id, command == "on")
         result = "включено" if command == "on" else "выключено"
     else:
-        if (
-            command == "color"
-            and args.value is not None
-            and not re.fullmatch(r"#?[0-9a-fA-F]{6}", args.value)
-        ):
-            raise ValueError('Укажите шесть цифр HEX, например FF5500 или "#FF5500".')
-        if command == "temp" and not re.fullmatch(r"[1-9][0-9]{0,4}", args.value):
-            raise ValueError("Укажите температуру в кельвинах, например 3000.")
+        if command == "color":
+            validate_settings(color=args.value)
+        if command == "temp":
+            validate_settings(temp=args.value)
         device = client.get_device(device_id)
         if command == "status":
             show_status(device, args.device)
@@ -160,6 +266,12 @@ def main(argv: list[str] | None = None) -> int:
         if path.exists() or (args.config and args.command != "add"):
             aliases = load_config(path).devices
 
+        if args.command == "set":
+            groups = [args]
+            while groups[-1].next_group is not None:
+                groups.append(parser.parse_args(["set", *groups[-1].next_group]))
+            set_devices(client, groups, aliases)
+            return 0
         if not browsing:
             control(client, args, aliases.get(args.device, args.device))
             return 0

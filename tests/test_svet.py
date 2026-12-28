@@ -52,7 +52,8 @@ class SvetTests(unittest.TestCase):
                 },
             ],
         }
-        self.result = {"status": "DONE"}
+        self.floor = {"id": "id2", "name": "Торшер"}
+        self.results = {}
         network = patch("svet.api.request.urlopen", side_effect=self.respond)
         self.urlopen = network.start()
         self.addCleanup(network.stop)
@@ -62,7 +63,7 @@ class SvetTests(unittest.TestCase):
         if request.get_method() == "GET":
             if request.full_url == "https://api.iot.yandex.net/v1.0/user/info":
                 data = {
-                    "devices": [{"id": "id2", "name": "Торшер"}, self.lamp],
+                    "devices": [self.floor, self.lamp],
                     "rooms": [{"id": "r1", "name": "Кабинет"}],
                 }
             else:
@@ -75,17 +76,28 @@ class SvetTests(unittest.TestCase):
             self.assertEqual(
                 request.full_url, "https://api.iot.yandex.net/v1.0/devices/actions"
             )
-            (device,) = json.loads(request.data)["devices"]
-            self.assertEqual(device["id"], "id1")
-            (action,) = device["actions"]
-            confirmation = {
-                "type": action["type"],
-                "state": {
-                    "instance": action["state"]["instance"],
-                    "action_result": self.result,
-                },
-            }
-            data = {"devices": [{"id": "id1", "capabilities": [confirmation]}]}
+            data = {"devices": []}
+            for device in reversed(json.loads(request.data)["devices"]):
+                confirmations = []
+                for action in reversed(device["actions"]):
+                    instance = action["state"]["instance"]
+                    result = self.results.get(
+                        (device["id"], instance), {"status": "DONE"}
+                    )
+                    if result is None:
+                        continue
+                    confirmations.append(
+                        {
+                            "type": action["type"],
+                            "state": {
+                                "instance": instance,
+                                "action_result": result,
+                            },
+                        }
+                    )
+                data["devices"].append(
+                    {"id": device["id"], "capabilities": confirmations}
+                )
         return BytesIO(json.dumps({"status": "ok", **data}).encode())
 
     def cli(self, *args, code=0):
@@ -117,15 +129,144 @@ class SvetTests(unittest.TestCase):
         for args, kind, instance, value in cases:
             with self.subTest(args=args):
                 self.cli(args[0], "desk", *args[1:])
-                action = json.loads(self.urlopen.call_args.args[0].data)["devices"][0][
-                    "actions"
-                ][0]
+                (device,) = json.loads(self.urlopen.call_args.args[0].data)["devices"]
+                self.assertEqual(device["id"], "id1")
+                (action,) = device["actions"]
                 state = {"instance": instance, "value": value}
                 if args[0] == "bri" and args[1].startswith(("+", "-")):
                     state["relative"] = True
                 self.assertEqual(
                     action, {"type": f"devices.capabilities.{kind}", "state": state}
                 )
+
+    def test_set_different_settings_in_one_post(self):
+        self.cli("add", "floor", "id2")
+        output = self.cli(
+            "set",
+            "desk",
+            "--on",
+            "--brightness",
+            "50",
+            "--temp",
+            "3000",
+            "--next",
+            "floor",
+            "--off",
+        )
+        self.assertIn("desk  ·  включено · яркость 50% · 3000 К", output)
+        self.assertIn("floor  ·  выключено", output)
+        get, post = [call.args[0] for call in self.urlopen.call_args_list]
+        self.assertEqual(get.get_method(), "GET")
+        desk, floor = json.loads(post.data)["devices"]
+        self.assertEqual(desk["id"], "id1")
+        self.assertEqual(
+            [item["state"] for item in desk["actions"]],
+            [
+                {"instance": "on", "value": True},
+                {"instance": "brightness", "value": 50},
+                {"instance": "temperature_k", "value": 3000},
+            ],
+        )
+        self.assertEqual(
+            floor,
+            {
+                "id": "id2",
+                "actions": [
+                    {
+                        "type": "devices.capabilities.on_off",
+                        "state": {"instance": "on", "value": False},
+                    }
+                ],
+            },
+        )
+
+    def test_set_shared_settings_without_read(self):
+        self.cli("set", "desk", "id2", "--on", "--bri", "-10")
+        self.urlopen.assert_called_once()
+        devices = json.loads(self.urlopen.call_args.args[0].data)["devices"]
+        self.assertEqual([device["id"] for device in devices], ["id1", "id2"])
+        for device in devices:
+            power, brightness = device["actions"]
+            self.assertEqual(power["state"], {"instance": "on", "value": True})
+            self.assertEqual(
+                brightness["state"],
+                {"instance": "brightness", "value": -10, "relative": True},
+            )
+
+    def test_set_color_uses_each_lamps_model(self):
+        self.floor["capabilities"] = [
+            {
+                "type": "devices.capabilities.color_setting",
+                "parameters": {"color_model": "rgb"},
+            }
+        ]
+        self.cli("set", "desk", "id2", "--color", "#ff5500")
+        get, post = [call.args[0] for call in self.urlopen.call_args_list]
+        self.assertTrue(get.full_url.endswith("/user/info"))
+        desk, floor = json.loads(post.data)["devices"]
+        self.assertEqual(
+            desk["actions"][0]["state"],
+            {"instance": "hsv", "value": {"h": 20, "s": 100, "v": 100}},
+        )
+        self.assertEqual(
+            floor["actions"][0]["state"], {"instance": "rgb", "value": 0xFF5500}
+        )
+
+    def test_set_scene(self):
+        self.lamp["capabilities"][2]["parameters"]["color_scene"] = {
+            "scenes": [{"id": "ocean"}]
+        }
+        self.cli("set", "desk", "--scene", "ocean", "--brightness", "0")
+        device = json.loads(self.urlopen.call_args.args[0].data)["devices"][0]
+        self.assertEqual(
+            [item["state"] for item in device["actions"]],
+            [
+                {"instance": "brightness", "value": 0},
+                {"instance": "scene", "value": "ocean"},
+            ],
+        )
+
+    def test_set_validates_every_group_before_sending(self):
+        for args in [
+            [],
+            ["--brightness", "101"],
+            ["--temp", "0"],
+            ["--color", "red"],
+            ["--on", "--next", "id1", "--off"],
+            ["--on", "--next", "id2"],
+        ]:
+            with self.subTest(args=args):
+                self.cli("set", "desk", *args, code=1)
+        for args in [
+            ["--on", "--off"],
+            ["--temp", "3000", "--color", "abcdef"],
+            ["--scene", "ocean", "--temp", "3000"],
+            ["--off", "--next"],
+        ]:
+            with (
+                self.subTest(args=args),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit) as exc,
+            ):
+                main(["set", "desk", *args])
+            self.assertEqual(exc.exception.code, 2)
+        self.urlopen.assert_not_called()
+        self.cli("set", "desk", "id2", "--on", "--temp", "3000", code=1)
+        self.cli("set", "id2", "--off", "--next", "desk", "--scene", "unknown", code=1)
+        self.assertEqual(
+            [call.args[0].get_method() for call in self.urlopen.call_args_list],
+            ["GET", "GET"],
+        )
+
+    def test_set_partial_failure_and_missing_confirmation(self):
+        self.results = {
+            ("id1", "brightness"): {"status": "ERROR", "error_code": "INVALID_VALUE"},
+            ("id2", "on"): None,
+        }
+        error = self.cli("set", "desk", "id2", "--on", "--brightness", "50", code=1)
+        self.assertIn("id1 · brightness — INVALID_VALUE", error)
+        self.assertIn("id2 · on — Яндекс не подтвердил", error)
+        self.urlopen.assert_called_once()
 
     def test_rgb_and_raw_id_without_config(self):
         self.path.unlink()
@@ -208,7 +349,10 @@ class SvetTests(unittest.TestCase):
         )
 
     def test_errors(self):
-        self.result = {"status": "ERROR", "error_code": "DEVICE_UNREACHABLE"}
+        self.results["id1", "on"] = {
+            "status": "ERROR",
+            "error_code": "DEVICE_UNREACHABLE",
+        }
         self.assertIn("DEVICE_UNREACHABLE", self.cli("on", "desk", code=1))
         self.urlopen.side_effect = URLError("offline")
         self.assertIn("offline", self.cli("list", code=1))
